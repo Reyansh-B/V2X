@@ -61,6 +61,42 @@ function cfg = platoon_config()
   cfg.nf.n_gn  = 2;            % Gauss-Newton refinements after the quadratic fit
   cfg.nf.Apinv = pinv([cfg.nf.x(:) cfg.nf.x(:).^2]);
 
+  %% ---------------------------------------------------------------------
+  %% v4 additions. Every default below is "off", so v3 results reproduce.
+  %% ---------------------------------------------------------------------
+
+  %% Odometry: speed-sensor scale error of each car (affects own speed, the speed
+  %  reported in the CAM and dead reckoning)
+  cfg.odo_bias = 0;            % std of the per-vehicle scale error [-]   PLACEHOLDER (v4 uses 0.002)
+
+  %% Radar impairments
+  cfg.radar.bias   = 0;        % std of a fixed per-vehicle range bias [m]   PLACEHOLDER (v4 uses 0.03)
+  cfg.radar.outage = [];       % [t0 t1]: all radars blind (fog, blinding); [] = never
+
+  %% Array impairments on top of the fixed calibration error nf.sig_cal
+  cfg.nf.drift_deg = 0;        % random-walk drift of each element's phase per packet [deg]
+  cfg.nf.fault     = [];       % [t vehicle element jump_deg]: one element's phase jumps (hardware fault);
+                               % vehicle counts the leader as 1, element is 1..Ka
+
+  %% Fused gap filter: Kalman filter on [gap; relative speed; relative accel]
+  %  Used by 'dcacc', 'nf_radar', 'nf_radar_twin', 'nf_radar_twin_cal'.
+  cfg.fus.sig_jerk = 3;        % relative jerk std of the motion model [m/s^3]
+  cfg.fus.sig_vcam = 0.05;     % std of the speed reported in the CAM [m/s]
+  cfg.fus.sig_acam = 0.1;      % std of the acceleration reported in the CAM [m/s^2]
+  cfg.fus.R_floor  = 0.02;     % floor added to the near-field gap std [m]
+  cfg.fus.t_nf     = 3;        % [s] near-field gap not used before this (twin warm-up)
+  cfg.fus.q_ref    = 0.0025;   % process noise of the radar-only reference filter [m^2/s]
+
+  %% Digital twin of each follower's antenna array (twin_init.m / twin_step.m)
+  cfg.twin.drift_deg = 0.01;   % bias drift per packet the twin allows for [deg]
+  cfg.twin.ref_k0    = 0.15;   % radar-aided calibration gain at start-up ...
+  cfg.twin.ref_k     = 0.01;   % ... and in steady state
+  cfg.twin.ref_tau   = 3;      % [s] decay time of the start-up gain
+  cfg.twin.ref_Pmax  = 4e-3;   % [m^2] use the radar as reference only once its filter has settled
+  cfg.twin.ref_dref  = 15;     % [m] reference gain scaled by min(1, (gap/ref_dref)^2): a radar bias
+                               % learned at gap d0 becomes (d/d0)^2 larger at gap d, so short-gap
+                               % references are down-weighted
+
   %% Leader manoeuvre: 'brake' | 'stopgo'
   cfg.scenario = 'stopgo';
 end

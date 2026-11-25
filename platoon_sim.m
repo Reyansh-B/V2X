@@ -10,6 +10,23 @@ function out = platoon_sim(cfg, sensor, seed)
 %            'nf'       near-field gap from the ACTUAL estimator (nf_estimate.m)
 %                       run on simulated phases at every received packet
 %
+%   v4 schemes: every follower has radar AND the CAM link, and one Kalman filter
+%   on [gap; relative speed; relative acceleration] combines what it receives.
+%            'dcacc'             radar + CAM. When the CAM goes stale the
+%                                predecessor's acceleration is estimated from the
+%                                radar-fed filter and used as feedforward
+%                                (graceful degradation, Ploeg et al., T-ITS 2015)
+%            'nf_radar'          + near-field gap from the array, no correction
+%            'nf_radar_twin'     + digital twin of the array (twin_step.m):
+%                                learns per-element phase errors, health test,
+%                                masks faulty elements, rejects bad fixes
+%            'nf_radar_twin_cal' + radar-aided calibration: the radar gap is used
+%                                as a reference to learn the part of the array
+%                                error the twin cannot see on its own
+%   With no V2X packet for cfg.ff_timeout, the v4 schemes use the estimated
+%   predecessor acceleration while the radar works, and fall back to ACC
+%   otherwise.
+%
 %   GNSS and near-field ranging ride on the SAME CAM packet as the feedforward,
 %   so a lost packet costs both. Radar ranging does not depend on the V2X link.
 %
@@ -21,6 +38,10 @@ function out = platoon_sim(cfg, sensor, seed)
   dt = cfg.dt; t = 0:dt:cfg.T; N = numel(t); Nv = cfg.Nv;
   h = cfg.h; r = cfg.r;
   cacc = ~strcmp(sensor, 'acc');
+  fused     = any(strcmp(sensor, {'dcacc', 'nf_radar', 'nf_radar_twin', 'nf_radar_twin_cal'}));
+  nf_fused  = fused && ~strcmp(sensor, 'dcacc');
+  use_twin  = any(strcmp(sensor, {'nf_radar_twin', 'nf_radar_twin_cal'}));
+  use_ref   = strcmp(sensor, 'nf_radar_twin_cal');
   use_radar = any(strcmp(sensor, {'acc', 'radar'}));
 
   %% States (row 1 = leader)
@@ -51,6 +72,11 @@ function out = platoon_sim(cfg, sensor, seed)
       sg(q) = o.longitudinal;
     end
   end
+  % v4 impairments: drawn only when switched on, so v3 runs are unchanged
+  if cfg.radar.bias > 0, rb = cfg.radar.bias*randn(Nv,1); else, rb = zeros(Nv,1); end
+  if cfg.odo_bias > 0 && ~strcmp(sensor, 'ideal'), ob = cfg.odo_bias*randn(Nv,1); else, ob = zeros(Nv,1); end   % speed-sensor scale error
+  fault = cfg.nf.fault; fault_done = isempty(fault);
+  routage = cfg.radar.outage;
 
   %% Timing
   spp = round(cfg.Tg/dt); lc = round(cfg.lat_c/dt);
@@ -63,80 +89,206 @@ function out = platoon_sim(cfg, sensor, seed)
   ge_bad = false(Nv,1);
   merr = nan(Nv*ceil(N/spp)+10, 2); nme = 0;     % [true gap, measured - true]
   nlost = 0; npk = 0;
+  ghat_log = nan(Nv,N);                          % gap the follower believes
+  src_log  = zeros(Nv,N,'int8');                 % gap source used: 0 none, 1 radar, 2 NF, 3 GNSS
+  hq_log   = nan(Nv,N);                          % twin health (chi2/dof) per packet
+
+  %% v4: fused filter + array twin
+  if fused
+    S  = repmat([gap0; 0; 0], 1, Nv);            % [gap; v_pred - v_own; a_pred - a_own]
+    PS = repmat(diag([1e-2 1e-2 1e-2]), [1 1 Nv]);
+    Fm = [1 dt dt^2/2; 0 1 dt; 0 0 1];
+    Qm = cfg.fus.sig_jerk^2*[dt^5/20 dt^4/8 dt^3/6; dt^4/8 dt^3/3 dt^2/2; dt^3/6 dt^2/2 dt];
+    grf = gap0*ones(Nv,1); Prf = 1e-2*ones(Nv,1);   % radar-only gap (calibration reference)
+    kw = 2*pi/nf.lam; kc = (nf.Ka+1)/2;
+    keepK = true(1, nf.Ka); keepK(kc) = false; xr = nf.x(keepK).';
+    tw = cell(Nv,1); pprev = cell(Nv,1);
+    if use_twin, for i = 2:Nv, tw{i} = twin_init(nf.Ka, cfg.twin.drift_deg); end, end
+    last_nf = -inf(Nv,1);
+    nf_used = 0; nf_rej = 0;
+  end
 
   for k = 2:N
     ks = k-1;                                    % "now" (latest known state)
     gnss(:,ks) = x(:,ks) + gc(ks) + gr(:,ks);
     u(1,ks) = ulead(ks);
+    radar_ok = isempty(routage) || ~(t(ks) >= routage(1) && t(ks) < routage(2));
+    if ~fault_done && t(ks) >= fault(1)          % hidden hardware fault on one element
+      cal(fault(2), fault(3)) = cal(fault(2), fault(3)) + fault(4)*pi/180;
+      fault_done = true;
+    end
     for i = 2:Nv
       p = i-1;
 
-      % ---------- V2X CAM reception ----------
-      if strcmp(sensor, 'ideal')
-        gm(i) = x(p,ks) - x(i,ks); vpm(i) = v(p,ks); apm(i) = a(p,ks); km(i) = ks;
-        uff(i) = u(p,ks); kff(i) = ks;
-      elseif mod(ks - ph(i), spp) == 0
-        npk = npk + 1;
-        lost = packet_lost(cfg.loss, t(ks), ge_bad(i));
-        if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i)); end
-        if lost
-          nlost = nlost + 1;
-        else
-          kd = max(1, ks - lc);
-          uff(i) = u(p,kd); kff(i) = kd;
-          if ~use_radar
-            gtrue = x(p,kd) - x(i,kd);
-            switch sensor
-              case 'gnss'
-                gmeas = gnss(p,kd) - gnss(i,kd);
-              case 'nf_crlb'
-                gq = min(max(gtrue, dg(1)), dg(end));
-                gmeas = gtrue + interp1(dg, sg, gq)*randn;
-              case 'nf'
-                dtrue = max(gtrue, 0.3);
-                snr = snr_linkbudget(dtrue, nf.lam, nf.margin_dB);
-                ms = nf_phase_meas(nf.theta, dtrue, nf.x, snr, nf.eta, nf.Mp, nf.Np, nf.lam, cal(i,:));
-                [th_h, d_h] = nf_estimate(ms, nf.x, nf.lam, nf.n_gn, nf.Apinv);
-                gmeas = d_h*cos(th_h);
-              otherwise
-                error('unknown sensor %s', sensor);
-            end
-            gm(i) = gmeas; vpm(i) = v(p,kd); apm(i) = a(p,kd); km(i) = kd;
-            nme = nme + 1; merr(nme,:) = [gtrue, gmeas - gtrue];
-          else
-            apm(i) = a(p,kd);                     % radar: CAM refreshes accel only
+      if fused
+        %% ================= v4: radar + CAM (+ NF) in one Kalman filter =================
+        vo = v(i,ks)*(1 + ob(i));                % own speed as the car measures it
+        S(:,i) = Fm*S(:,i); PS(:,:,i) = Fm*PS(:,:,i)*Fm.' + Qm;
+        grf(i) = grf(i) + S(2,i)*dt; Prf(i) = Prf(i) + cfg.fus.q_ref*dt;
+
+        % ---------- V2X CAM reception ----------
+        if mod(ks - ph(i), spp) == 0
+          npk = npk + 1;
+          if nf_fused && nf.drift_deg > 0       % hidden array drift
+            cal(i,:) = cal(i,:) + nf.drift_deg*pi/180*randn(1, nf.Ka);
           end
+          lost = packet_lost(cfg.loss, t(ks), ge_bad(i));
+          if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i)); end
+          if lost
+            nlost = nlost + 1;
+          else
+            kd = max(1, ks - lc); lat = (ks - kd)*dt;
+            uff(i) = u(p,kd); kff(i) = kd;
+            % predecessor's reported speed and acceleration -> relative states
+            z = [v(p,kd)*(1 + ob(p)) - v(i,kd)*(1 + ob(i)) + S(3,i)*lat; a(p,kd) - a(i,kd)];
+            [S(:,i), PS(:,:,i)] = kf_upd(S(:,i), PS(:,:,i), z, [0 1 0; 0 0 1], ...
+                                         diag([cfg.fus.sig_vcam^2, cfg.fus.sig_acam^2]));
+            if nf_fused
+              % --- near-field: phases of THIS packet across the array ---
+              gtrue = x(p,kd) - x(i,kd); dtrue = max(gtrue, 0.3);
+              snr = snr_linkbudget(dtrue, nf.lam, nf.margin_dB);
+              s2  = nf.eta/(2*nf.Mp*nf.Np*snr);    % one element's phase noise variance
+              e   = sqrt(s2)*randn(1, nf.Ka);
+              phs = nf_phase(nf.theta, dtrue, nf.x, kw);
+              obs = angle(exp(1j*(phs(keepK) + cal(i,keepK) - cal(i,kc) + e(keepK) - e(kc)))).';
+              if use_twin
+                [tw{i}, th, dh, qd, ok] = twin_step(tw{i}, t(ks), obs, s2, xr, kw, kc, nf.lam/2, cfg.Tg);
+                hq_log(i,ks) = qd;
+              else
+                if isempty(pprev{i}), pprev{i} = nf_coarse(obs, xr, kw, kc, nf.lam/2); end
+                [th, dh] = nf_fit(obs, xr, kw, true(nf.Ka-1,1), pprev{i});
+                pprev{i} = [th; dh]; ok = true;
+              end
+              if ok && t(ks) >= cfg.fus.t_nf
+                bnd = nearfieldBounds(th, max(dh, 0.3), nf.x, nf.Mp, nf.Np, snr, nf.eta, nf.fc, 'nuisance');
+                Rg  = bnd.longitudinal^2 + cfg.fus.R_floor^2;
+                [S(:,i), PS(:,:,i)] = kf_upd(S(:,i), PS(:,:,i), dh*cos(th) + S(2,i)*lat, [1 0 0], Rg);
+                nf_used = nf_used + 1; last_nf(i) = t(ks);
+                nme = nme + 1; merr(nme,:) = [gtrue, dh*cos(th) - gtrue];
+              elseif ~ok
+                nf_rej = nf_rej + 1;
+              end
+              % --- radar-aided calibration of the array ---
+              if use_ref && ok && radar_ok && Prf(i) < cfg.twin.ref_Pmax
+                % gain weighted by (gap/ref_dref)^2: a radar bias learned at a short gap would
+                % grow as (d/d_learned)^2 at longer gaps, so the long-gap reference counts most
+                Kref = (cfg.twin.ref_k + cfg.twin.ref_k0*exp(-t(ks)/cfg.twin.ref_tau)) ...
+                       * min(1, (grf(i)/cfg.twin.ref_dref)^2);
+                rref = angle(exp(1j*(obs - tw{i}.bd - nf_phase(th, grf(i) - S(2,i)*lat, xr, kw))));
+                m = tw{i}.mask;
+                tw{i}.bd(m) = tw{i}.bd(m) + Kref*rref(m);
+              end
+            end
+          end
+        end
+
+        % ---------- radar ----------
+        if radar_ok && mod(ks, nr) == 0
+          kd = max(1, ks - lr); lat = (ks - kd)*dt;
+          gtrue = x(p,kd) - x(i,kd);
+          zg = gtrue + rb(i) + cfg.radar.sig_r*randn + S(2,i)*lat;
+          zv = v(p,kd) - v(i,kd) + cfg.radar.sig_v*randn + S(3,i)*lat;
+          [S(:,i), PS(:,:,i)] = kf_upd(S(:,i), PS(:,:,i), [zg; zv], [1 0 0; 0 1 0], ...
+                                       diag([cfg.radar.sig_r^2 + cfg.radar.bias^2, cfg.radar.sig_v^2]));
+          Kr = Prf(i)/(Prf(i) + cfg.radar.sig_r^2);
+          grf(i) = grf(i) + Kr*(zg - grf(i)); Prf(i) = Prf(i)*(1 - Kr);
+          if ~nf_fused, nme = nme + 1; merr(nme,:) = [gtrue, zg - S(2,i)*lat - gtrue]; end
+        end
+
+        % ---------- CACC law with graceful degradation ----------
+        g_hat = S(1,i);
+        e    = g_hat - r - h*vo;
+        edot = S(2,i) - h*a(i,ks);
+        if (ks - kff(i))*dt <= cfg.ff_timeout
+          ff = uff(i); kp = cfg.kp; kdg = cfg.kd;                  % CACC
+        elseif radar_ok
+          ff = a(i,ks) + S(3,i); kp = cfg.kp; kdg = cfg.kd;       % dCACC: estimated accel
+        else
+          ff = 0; kp = cfg.kp_acc; kdg = cfg.kd_acc;               % ACC fallback
+        end
+        if t(ks) - last_nf(i) <= 2*cfg.Tg, src_log(i,ks) = 2;
+        elseif radar_ok, src_log(i,ks) = 1; end
+
+      else
+        %% ================= v1-v3 schemes (unchanged when the v4 options are off) =================
+        vo = v(i,ks)*(1 + ob(i));                % own speed as the car measures it
+        % ---------- V2X CAM reception ----------
+        if strcmp(sensor, 'ideal')
+          gm(i) = x(p,ks) - x(i,ks); vpm(i) = v(p,ks); apm(i) = a(p,ks); km(i) = ks;
+          uff(i) = u(p,ks); kff(i) = ks;
+        elseif mod(ks - ph(i), spp) == 0
+          npk = npk + 1;
+          if strcmp(sensor, 'nf') && nf.drift_deg > 0
+            cal(i,:) = cal(i,:) + nf.drift_deg*pi/180*randn(1, nf.Ka);
+          end
+          lost = packet_lost(cfg.loss, t(ks), ge_bad(i));
+          if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i)); end
+          if lost
+            nlost = nlost + 1;
+          else
+            kd = max(1, ks - lc);
+            uff(i) = u(p,kd); kff(i) = kd;
+            if ~use_radar
+              gtrue = x(p,kd) - x(i,kd);
+              switch sensor
+                case 'gnss'
+                  gmeas = gnss(p,kd) - gnss(i,kd);
+                case 'nf_crlb'
+                  gq = min(max(gtrue, dg(1)), dg(end));
+                  gmeas = gtrue + interp1(dg, sg, gq)*randn;
+                case 'nf'
+                  dtrue = max(gtrue, 0.3);
+                  snr = snr_linkbudget(dtrue, nf.lam, nf.margin_dB);
+                  ms = nf_phase_meas(nf.theta, dtrue, nf.x, snr, nf.eta, nf.Mp, nf.Np, nf.lam, cal(i,:));
+                  [th_h, d_h] = nf_estimate(ms, nf.x, nf.lam, nf.n_gn, nf.Apinv);
+                  gmeas = d_h*cos(th_h);
+                otherwise
+                  error('unknown sensor %s', sensor);
+              end
+              gm(i) = gmeas; vpm(i) = v(p,kd)*(1 + ob(p)); apm(i) = a(p,kd); km(i) = kd;
+              nme = nme + 1; merr(nme,:) = [gtrue, gmeas - gtrue];
+            else
+              apm(i) = a(p,kd);                     % radar: CAM refreshes accel only
+            end
+          end
+        end
+
+        % ---------- radar ----------
+        if use_radar && radar_ok && mod(ks, nr) == 0
+          kd = max(1, ks - lr);
+          gtrue = x(p,kd) - x(i,kd);
+          gm(i)  = gtrue + rb(i) + cfg.radar.sig_r*randn;
+          vpm(i) = v(i,kd)*(1 + ob(i)) + (v(p,kd) - v(i,kd)) + cfg.radar.sig_v*randn;
+          if ~cacc, apm(i) = 0; end
+          km(i) = kd;
+          nme = nme + 1; merr(nme,:) = [gtrue, gm(i) - gtrue];
+        end
+
+        % ---------- dead-reckoned gap / predecessor speed ----------
+        dtm = (ks - km(i))*dt;
+        dta = min(dtm, cfg.ff_timeout);            % don't extrapolate accel for long
+        vp_hat = max(0, vpm(i) + apm(i)*dta);
+        g_hat  = gm(i) + vpm(i)*dtm + apm(i)*dta*(dtm - dta/2) - (x(i,ks) - x(i,km(i)))*(1 + ob(i));
+
+        % ---------- CACC law (Ploeg 2014) ----------
+        e    = g_hat - r - h*vo;
+        edot = vp_hat - vo - h*a(i,ks);
+        if cacc && (ks - kff(i))*dt <= cfg.ff_timeout
+          ff = uff(i); kp = cfg.kp; kdg = cfg.kd;          % CACC mode
+        else
+          ff = 0; kp = cfg.kp_acc; kdg = cfg.kd_acc;       % ACC / degraded mode
+        end
+        if use_radar
+          if radar_ok, src_log(i,ks) = 1; end
+        elseif ~strcmp(sensor, 'ideal')
+          if dtm <= 2*cfg.Tg, src_log(i,ks) = 2 + strcmp(sensor, 'gnss'); end
         end
       end
 
-      % ---------- radar ----------
-      if use_radar && mod(ks, nr) == 0
-        kd = max(1, ks - lr);
-        gtrue = x(p,kd) - x(i,kd);
-        gm(i)  = gtrue + cfg.radar.sig_r*randn;
-        vpm(i) = v(i,kd) + (v(p,kd) - v(i,kd)) + cfg.radar.sig_v*randn;
-        if ~cacc, apm(i) = 0; end
-        km(i) = kd;
-        nme = nme + 1; merr(nme,:) = [gtrue, gm(i) - gtrue];
-      end
-
-      % ---------- dead-reckoned gap / predecessor speed ----------
-      dtm = (ks - km(i))*dt;
-      dta = min(dtm, cfg.ff_timeout);            % don't extrapolate accel for long
-      vp_hat = max(0, vpm(i) + apm(i)*dta);
-      g_hat  = gm(i) + vpm(i)*dtm + apm(i)*dta*(dtm - dta/2) - (x(i,ks) - x(i,km(i)));
-
-      % ---------- CACC law (Ploeg 2014) ----------
-      e    = g_hat - r - h*v(i,ks);
-      edot = vp_hat - v(i,ks) - h*a(i,ks);
-      if cacc && (ks - kff(i))*dt <= cfg.ff_timeout
-        ff = uff(i); kp = cfg.kp; kdg = cfg.kd;          % CACC mode
-      else
-        ff = 0; kp = cfg.kp_acc; kdg = cfg.kd_acc;       % ACC / degraded mode
-      end
       uc(i) = uc(i) + dt/h*(-uc(i) + kp*e + kdg*edot + ff);
       uc(i) = min(cfg.umax, max(cfg.umin, uc(i)));
       u(i,ks) = uc(i);
+      ghat_log(i,ks) = g_hat;
     end
     % ---------- vehicle dynamics ----------
     a(:,k) = a(:,ks) + dt*(u(:,ks) - a(:,ks))/cfg.tau;
@@ -161,6 +313,29 @@ function out = platoon_sim(cfg, sensor, seed)
   out.min_ttc   = min(ttc(:));
   out.meas_err  = merr(1:nme,:);
   out.loss_rate = nlost / max(npk, 1);
+  % v4 outputs
+  out.gap_hat  = ghat_log(2:end,:);              % row j = what follower j+1 believes
+  est = out.gap_hat - gap; est(:,1) = NaN;
+  out.est_err  = est;                            % belief - truth [m]
+  ev = est(:, t > 1); ev = ev(~isnan(ev));
+  out.est_rms  = sqrt(mean(ev.^2));
+  out.src      = src_log(2:end,:);
+  out.health   = hq_log(2:end,:);
+  out.detect   = repmat({zeros(0,2)}, Nv-1, 1);  % twin: rows [time, masked index]
+  out.nf_used  = 0; out.nf_rejected = 0;
+  if fused
+    out.nf_used = nf_used; out.nf_rejected = nf_rej;
+    if use_twin, for i = 2:Nv, out.detect{i-1} = tw{i}.detect; end, end
+  end
+end
+
+function [s, P] = kf_upd(s, P, z, H, R)
+  y  = z - H*s;
+  Sx = H*P*H.' + R;
+  K  = P*H.'/Sx;
+  s  = s + K*y;
+  P  = (eye(numel(s)) - K*H)*P;
+  P  = (P + P.')/2;
 end
 
 function lost = packet_lost(L, tk, bad)

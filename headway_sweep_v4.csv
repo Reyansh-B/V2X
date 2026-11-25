@@ -1,0 +1,12 @@
+scheme,hmin_noloss,hmin_ge,hmin_ge_outage
+ideal,0.10,0.10,0.10
+ACC (radar),1.10,1.10,NaN
+CACC radar,0.10,0.50,NaN
+dCACC radar,0.10,0.20,0.30
+CACC GNSS-DGNSS,0.30,1.40,1.40
+CACC GNSS-RTK,0.10,1.20,1.20
+CACC NF,0.10,0.90,0.90
+CACC NF cal3deg,0.10,0.90,0.90
+NF+radar,0.10,0.30,0.40
+NF+radar+twin,0.10,0.30,0.40
+NF+radar+twin+cal,0.10,0.30,0.40
