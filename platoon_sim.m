@@ -73,8 +73,14 @@ function out = platoon_sim(cfg, sensor, seed)
     end
   end
   % v4 impairments: drawn only when switched on, so v3 runs are unchanged
-  if cfg.radar.bias > 0, rb = cfg.radar.bias*randn(Nv,1); else, rb = zeros(Nv,1); end
-  if cfg.odo_bias > 0 && ~strcmp(sensor, 'ideal'), ob = cfg.odo_bias*randn(Nv,1); else, ob = zeros(Nv,1); end   % speed-sensor scale error
+  crn = isfield(cfg, 'crn') && cfg.crn;
+  if crn                                         % always draw, so later draws line up across schemes
+    rb = cfg.radar.bias*randn(Nv,1); ob = cfg.odo_bias*randn(Nv,1);
+    if strcmp(sensor, 'ideal'), ob = zeros(Nv,1); end
+  else
+    if cfg.radar.bias > 0, rb = cfg.radar.bias*randn(Nv,1); else, rb = zeros(Nv,1); end
+    if cfg.odo_bias > 0 && ~strcmp(sensor, 'ideal'), ob = cfg.odo_bias*randn(Nv,1); else, ob = zeros(Nv,1); end   % speed-sensor scale error
+  end
   fault = cfg.nf.fault; fault_done = isempty(fault);
   routage = cfg.radar.outage;
 
@@ -82,6 +88,14 @@ function out = platoon_sim(cfg, sensor, seed)
   spp = round(cfg.Tg/dt); lc = round(cfg.lat_c/dt);
   nr  = round(cfg.radar.Tr/dt); lr = round(cfg.radar.lat/dt);
   ph  = randi(spp, Nv, 1) - 1;                   % CAM phase offsets
+  if crn   % common random numbers, indexed by CAM slot / radar scan
+    ncam = floor(N/spp) + 2; nrad = floor(N/nr) + 2;
+    UL = rand(Nv, ncam); UG = rand(Nv, ncam);                      % packet loss, GE state
+    DR = randn(Nv, nf.Ka, ncam); EN = randn(Nv, nf.Ka, ncam);      % phase drift, phase noise
+    RR = randn(Nv, nrad, 2);                                       % radar range / range-rate noise
+  end
+  ad = cfg.adapt; marg = zeros(Nv,1);
+  marg_log = zeros(Nv,N); sig_log = nan(Nv,N);
 
   %% Follower memory
   gm = gap0*ones(Nv,1); vpm = cfg.v0*ones(Nv,1); apm = zeros(Nv,1); km = ones(Nv,1);
@@ -92,6 +106,10 @@ function out = platoon_sim(cfg, sensor, seed)
   ghat_log = nan(Nv,N);                          % gap the follower believes
   src_log  = zeros(Nv,N,'int8');                 % gap source used: 0 none, 1 radar, 2 NF, 3 GNSS
   hq_log   = nan(Nv,N);                          % twin health (chi2/dof) per packet
+  mode_log = zeros(Nv,N,'int8');                 % controller mode: 0 CACC, 1 dCACC, 2 ACC
+  rx_log   = nan(Nv,N);                          % V2X message slot: 1 received, 0 lost
+  nfu_log  = nan(Nv,N);                          % NF fix: 1 used by the filter, 0 rejected by the twin
+  cal_log  = false(Nv,N);                        % radar-aided calibration step applied
 
   %% v4: fused filter + array twin
   if fused
@@ -124,16 +142,21 @@ function out = platoon_sim(cfg, sensor, seed)
         %% ================= v4: radar + CAM (+ NF) in one Kalman filter =================
         vo = v(i,ks)*(1 + ob(i));                % own speed as the car measures it
         S(:,i) = Fm*S(:,i); PS(:,:,i) = Fm*PS(:,:,i)*Fm.' + Qm;
+        PS(1,1,i) = PS(1,1,i) + (cfg.fus.q_odo*vo)^2*dt;   % odometry-driven gap uncertainty
         grf(i) = grf(i) + S(2,i)*dt; Prf(i) = Prf(i) + cfg.fus.q_ref*dt;
 
         % ---------- V2X CAM reception ----------
         if mod(ks - ph(i), spp) == 0
           npk = npk + 1;
+          cs = (ks - ph(i))/spp + 1;             % CAM slot index
           if nf_fused && nf.drift_deg > 0       % hidden array drift
-            cal(i,:) = cal(i,:) + nf.drift_deg*pi/180*randn(1, nf.Ka);
+            if crn, w = DR(i,:,cs); else, w = randn(1, nf.Ka); end
+            cal(i,:) = cal(i,:) + nf.drift_deg*pi/180*w;
           end
-          lost = packet_lost(cfg.loss, t(ks), ge_bad(i));
-          if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i)); end
+          if crn, u1 = UL(i,cs); u2 = UG(i,cs); else, u1 = []; u2 = []; end
+          lost = packet_lost(cfg.loss, t(ks), ge_bad(i), u1);
+          rx_log(i,ks) = ~lost;
+          if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i), u2); end
           if lost
             nlost = nlost + 1;
           else
@@ -148,7 +171,7 @@ function out = platoon_sim(cfg, sensor, seed)
               gtrue = x(p,kd) - x(i,kd); dtrue = max(gtrue, 0.3);
               snr = snr_linkbudget(dtrue, nf.lam, nf.margin_dB);
               s2  = nf.eta/(2*nf.Mp*nf.Np*snr);    % one element's phase noise variance
-              e   = sqrt(s2)*randn(1, nf.Ka);
+              if crn, e = sqrt(s2)*EN(i,:,cs); else, e = sqrt(s2)*randn(1, nf.Ka); end
               phs = nf_phase(nf.theta, dtrue, nf.x, kw);
               obs = angle(exp(1j*(phs(keepK) + cal(i,keepK) - cal(i,kc) + e(keepK) - e(kc)))).';
               if use_twin
@@ -163,10 +186,10 @@ function out = platoon_sim(cfg, sensor, seed)
                 bnd = nearfieldBounds(th, max(dh, 0.3), nf.x, nf.Mp, nf.Np, snr, nf.eta, nf.fc, 'nuisance');
                 Rg  = bnd.longitudinal^2 + cfg.fus.R_floor^2;
                 [S(:,i), PS(:,:,i)] = kf_upd(S(:,i), PS(:,:,i), dh*cos(th) + S(2,i)*lat, [1 0 0], Rg);
-                nf_used = nf_used + 1; last_nf(i) = t(ks);
+                nf_used = nf_used + 1; last_nf(i) = t(ks); nfu_log(i,ks) = 1;
                 nme = nme + 1; merr(nme,:) = [gtrue, dh*cos(th) - gtrue];
               elseif ~ok
-                nf_rej = nf_rej + 1;
+                nf_rej = nf_rej + 1; nfu_log(i,ks) = 0;
               end
               % --- radar-aided calibration of the array ---
               if use_ref && ok && radar_ok && Prf(i) < cfg.twin.ref_Pmax
@@ -177,6 +200,7 @@ function out = platoon_sim(cfg, sensor, seed)
                 rref = angle(exp(1j*(obs - tw{i}.bd - nf_phase(th, grf(i) - S(2,i)*lat, xr, kw))));
                 m = tw{i}.mask;
                 tw{i}.bd(m) = tw{i}.bd(m) + Kref*rref(m);
+                cal_log(i,ks) = true;
               end
             end
           end
@@ -186,8 +210,9 @@ function out = platoon_sim(cfg, sensor, seed)
         if radar_ok && mod(ks, nr) == 0
           kd = max(1, ks - lr); lat = (ks - kd)*dt;
           gtrue = x(p,kd) - x(i,kd);
-          zg = gtrue + rb(i) + cfg.radar.sig_r*randn + S(2,i)*lat;
-          zv = v(p,kd) - v(i,kd) + cfg.radar.sig_v*randn + S(3,i)*lat;
+          if crn, w = squeeze(RR(i, ks/nr, :)); else, w = [randn; randn]; end
+          zg = gtrue + rb(i) + cfg.radar.sig_r*w(1) + S(2,i)*lat;
+          zv = v(p,kd) - v(i,kd) + cfg.radar.sig_v*w(2) + S(3,i)*lat;
           [S(:,i), PS(:,:,i)] = kf_upd(S(:,i), PS(:,:,i), [zg; zv], [1 0 0; 0 1 0], ...
                                        diag([cfg.radar.sig_r^2 + cfg.radar.bias^2, cfg.radar.sig_v^2]));
           Kr = Prf(i)/(Prf(i) + cfg.radar.sig_r^2);
@@ -197,14 +222,22 @@ function out = platoon_sim(cfg, sensor, seed)
 
         % ---------- CACC law with graceful degradation ----------
         g_hat = S(1,i);
-        e    = g_hat - r - h*vo;
+        % uncertainty-aware spacing: extra margin = kappa * filter gap std, slew-limited
+        sg = sqrt(PS(1,1,i)); sig_log(i,ks) = sg;
+        acc_mode = (ks - kff(i))*dt > cfg.ff_timeout && ~radar_ok;   % no feedforward and no radar
+        mt = min(ad.mmax, ad.kappa*sg + ad.h_fb*vo*acc_mode);
+        marg(i) = marg(i) + max(-ad.rate*dt, min(ad.rate_up*dt, mt - marg(i)));
+        marg_log(i,ks) = marg(i);
+        e    = g_hat - r - h*vo - marg(i);
         edot = S(2,i) - h*a(i,ks);
         if (ks - kff(i))*dt <= cfg.ff_timeout
           ff = uff(i); kp = cfg.kp; kdg = cfg.kd;                  % CACC
         elseif radar_ok
           ff = a(i,ks) + S(3,i); kp = cfg.kp; kdg = cfg.kd;       % dCACC: estimated accel
+          mode_log(i,ks) = 1;
         else
           ff = 0; kp = cfg.kp_acc; kdg = cfg.kd_acc;               % ACC fallback
+          mode_log(i,ks) = 2;
         end
         if t(ks) - last_nf(i) <= 2*cfg.Tg, src_log(i,ks) = 2;
         elseif radar_ok, src_log(i,ks) = 1; end
@@ -218,11 +251,15 @@ function out = platoon_sim(cfg, sensor, seed)
           uff(i) = u(p,ks); kff(i) = ks;
         elseif mod(ks - ph(i), spp) == 0
           npk = npk + 1;
+          cs = (ks - ph(i))/spp + 1;
           if strcmp(sensor, 'nf') && nf.drift_deg > 0
-            cal(i,:) = cal(i,:) + nf.drift_deg*pi/180*randn(1, nf.Ka);
+            if crn, w = DR(i,:,cs); else, w = randn(1, nf.Ka); end
+            cal(i,:) = cal(i,:) + nf.drift_deg*pi/180*w;
           end
-          lost = packet_lost(cfg.loss, t(ks), ge_bad(i));
-          if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i)); end
+          if crn, u1 = UL(i,cs); u2 = UG(i,cs); else, u1 = []; u2 = []; end
+          lost = packet_lost(cfg.loss, t(ks), ge_bad(i), u1);
+          rx_log(i,ks) = ~lost;
+          if strcmp(cfg.loss.type, 'ge'), ge_bad(i) = ge_next(cfg.loss, ge_bad(i), u2); end
           if lost
             nlost = nlost + 1;
           else
@@ -257,8 +294,9 @@ function out = platoon_sim(cfg, sensor, seed)
         if use_radar && radar_ok && mod(ks, nr) == 0
           kd = max(1, ks - lr);
           gtrue = x(p,kd) - x(i,kd);
-          gm(i)  = gtrue + rb(i) + cfg.radar.sig_r*randn;
-          vpm(i) = v(i,kd)*(1 + ob(i)) + (v(p,kd) - v(i,kd)) + cfg.radar.sig_v*randn;
+          if crn, w = squeeze(RR(i, ks/nr, :)); else, w = [randn; randn]; end
+          gm(i)  = gtrue + rb(i) + cfg.radar.sig_r*w(1);
+          vpm(i) = v(i,kd)*(1 + ob(i)) + (v(p,kd) - v(i,kd)) + cfg.radar.sig_v*w(2);
           if ~cacc, apm(i) = 0; end
           km(i) = kd;
           nme = nme + 1; merr(nme,:) = [gtrue, gm(i) - gtrue];
@@ -277,6 +315,7 @@ function out = platoon_sim(cfg, sensor, seed)
           ff = uff(i); kp = cfg.kp; kdg = cfg.kd;          % CACC mode
         else
           ff = 0; kp = cfg.kp_acc; kdg = cfg.kd_acc;       % ACC / degraded mode
+          mode_log(i,ks) = 2;
         end
         if use_radar
           if radar_ok, src_log(i,ks) = 1; end
@@ -295,7 +334,7 @@ function out = platoon_sim(cfg, sensor, seed)
     v(:,k) = max(0, v(:,ks) + dt*a(:,k));
     x(:,k) = x(:,ks) + dt*v(:,k);
   end
-  u(:,N) = u(:,N-1);
+  u(:,N) = u(:,N-1); marg_log(:,N) = marg_log(:,N-1); sig_log(:,N) = sig_log(:,N-1);
 
   %% Metrics
   gap = x(1:end-1,:) - x(2:end,:);               % row j = gap in front of vehicle j+1
@@ -321,8 +360,14 @@ function out = platoon_sim(cfg, sensor, seed)
   out.est_rms  = sqrt(mean(ev.^2));
   out.src      = src_log(2:end,:);
   out.health   = hq_log(2:end,:);
+  out.mode     = mode_log(2:end,:);              % 0 CACC, 1 dCACC, 2 ACC
+  out.rx       = rx_log(2:end,:);                % V2X message received (1) / lost (0), NaN between slots
+  out.nf_fix   = nfu_log(2:end,:);               % NF fix used (1) / rejected by twin (0), NaN otherwise
+  out.cal_step = cal_log(2:end,:);               % radar-aided calibration applied
   out.detect   = repmat({zeros(0,2)}, Nv-1, 1);  % twin: rows [time, masked index]
   out.nf_used  = 0; out.nf_rejected = 0;
+  out.margin   = marg_log(2:end,:);              % uncertainty-aware spacing margin [m]
+  out.sig_gap  = sig_log(2:end,:);               % fused filter's own gap std [m]
   if fused
     out.nf_used = nf_used; out.nf_rejected = nf_rej;
     if use_twin, for i = 2:Nv, out.detect{i-1} = tw{i}.detect; end, end
@@ -338,16 +383,19 @@ function [s, P] = kf_upd(s, P, z, H, R)
   P  = (P + P.')/2;
 end
 
-function lost = packet_lost(L, tk, bad)
+function lost = packet_lost(L, tk, bad, uu)
+  % uu: pre-drawn uniform (common random numbers) or [] to draw now
   switch L.type
     case 'none',  lost = false;
     case 'burst', lost = tk > L.burst(1) && tk < L.burst(2);
     case 'ge'
-      if bad, lost = rand < L.pl_bad; else, lost = rand < L.pl_good; end
+      if nargin < 4 || isempty(uu), uu = rand; end
+      if bad, lost = uu < L.pl_bad; else, lost = uu < L.pl_good; end
     otherwise, error('unknown loss type');
   end
 end
 
-function bad = ge_next(L, bad)
-  if bad, bad = ~(rand < L.p_bg); else, bad = rand < L.p_gb; end
+function bad = ge_next(L, bad, uu)
+  if nargin < 3 || isempty(uu), uu = rand; end
+  if bad, bad = ~(uu < L.p_bg); else, bad = uu < L.p_gb; end
 end

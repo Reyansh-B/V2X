@@ -86,6 +86,28 @@ function cfg = platoon_config()
   cfg.fus.R_floor  = 0.02;     % floor added to the near-field gap std [m]
   cfg.fus.t_nf     = 3;        % [s] near-field gap not used before this (twin warm-up)
   cfg.fus.q_ref    = 0.0025;   % process noise of the radar-only reference filter [m^2/s]
+  cfg.fus.q_odo    = 0;        % gap random-walk density per unit own speed [1/sqrt(s)]: makes the filter's
+                               % gap variance grow with distance driven on odometry (speedometer scale
+                               % error). 0 = off (v4 results). v5 uses 0.004.
+
+  %% Random numbers
+  cfg.crn = false;             % true: common random numbers. Packet losses, phase drift, phase noise and
+                               % radar noise are drawn up front from the seed, so every sensing scheme sees
+                               % exactly the same losses and noise in a given run (fair comparison).
+                               % false: draw on the fly (reproduces v3/v4 results).
+
+  %% Uncertainty-aware spacing (fused schemes only)
+  %  desired gap = r + h*v + m(t)
+  %  m -> min(mmax, kappa*sigma_gap + h_fb*v*[in ACC fallback]), rising at most rate_up, falling at most rate
+  %  sigma_gap is the fused filter's own gap std: it grows when radar is lost, packets are lost
+  %  or the twin rejects near-field fixes, and shrinks when good measurements arrive.
+  %  The h_fb term adds headway while the car has neither feedforward nor radar (ACC fallback),
+  %  because ACC needs a much larger headway than CACC to stay string-stable.
+  cfg.adapt.kappa   = 0;       % margin in filter std's (0 = off; v5 uses 3)
+  cfg.adapt.h_fb    = 0;       % [s] extra headway in ACC fallback (0 = off; v5 uses 0.8)
+  cfg.adapt.rate_up = 1.0;     % [m/s] max rate at which the margin grows
+  cfg.adapt.rate    = 0.5;     % [m/s] max rate at which the margin shrinks (keeps closing gentle)
+  cfg.adapt.mmax    = 5;       % [m] cap on the margin
 
   %% Digital twin of each follower's antenna array (twin_init.m / twin_step.m)
   cfg.twin.drift_deg = 0.01;   % bias drift per packet the twin allows for [deg]

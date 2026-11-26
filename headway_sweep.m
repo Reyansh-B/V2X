@@ -1,7 +1,10 @@
-% headway_sweep.m  (v4)
+% headway_sweep.m  (v5)
 % Minimum time headway h at which each sensing scheme keeps the platoon
-% collision-free and (empirically) string stable, now including the v4
-% radar + near-field fusion schemes with the array digital twin.
+% collision-free and (empirically) string stable, including the radar +
+% near-field fusion schemes with the array digital twin and, new in v5,
+% uncertainty-aware spacing. v5 uses common random numbers (cfg.crn), so in run
+% r every scheme sees the same packet losses and noise: differences between
+% schemes are real, not luck (in v4 they were not, see README).
 %
 % Empirical criterion over Nruns Monte Carlo runs of the manoeuvre:
 %   min gap >= gap_safe in EVERY run (no collision, safety margin kept)  AND
@@ -14,14 +17,16 @@
 %   radar: 3 cm per-vehicle bias; near-field array: 3 deg rms per-element
 %   calibration error (except 'CACC NF', kept at 0 for comparison with v3),
 %   0.01 deg/packet drift.
-% Loss settings: none | Gilbert-Elliott V2X loss | GE loss + radar outage 25-40 s.
+% Loss settings: none | Gilbert-Elliott V2X loss | GE loss + radar outage 25-40 s |
+%                GE loss + radar outage 10-40 s.
+% For the adaptive schemes, h is the base headway h0; the margin comes on top.
 %
 % Outputs
-%   headway_sweep_v4.csv         h_min per scheme and loss setting
-%   headway_sweep_v4_detail.csv  every tested h: min gap, gamma_a, which test failed
-%   headway_sweep_v4.png         figure (plot_headway_sweep)
-% The v3 results (headway_sweep.csv / .png) are left untouched.
-% Runtime: about 1-2 h in MATLAB (twin schemes dominate). Set Nruns = 3 for a quick look.
+%   headway_sweep_v5.csv         h_min per scheme and loss setting
+%   headway_sweep_v5_detail.csv  every tested h: min gap, gamma_a, which test failed
+%   headway_sweep_v5.png         figure (plot_headway_sweep)
+% The v3 and v4 results (headway_sweep.csv/.png, headway_sweep_v4*) are left untouched.
+% Runtime: about 1-3 h in MATLAB (twin schemes dominate). Set Nruns = 3 for a quick look.
 clear; clc; close all;
 
 Nruns = 10; tol = 0.01; gap_safe = 1.0;   % [m]
@@ -30,7 +35,10 @@ base = platoon_config();
 base.radar.bias   = 0.03;
 base.odo_bias     = 0.002;                % PLACEHOLDER speed-sensor scale error (0.2 %)
 base.nf.drift_deg = 0.01;
+base.crn          = true;                 % common random numbers (fair comparison)
+base.fus.q_odo    = 0.008;                % honest filter gap std
 cal3 = 3*pi/180;
+AD = {'adapt.kappa', 3, 'adapt.h_fb', 0.8};   % uncertainty-aware spacing
 schemes = {
   'ideal',              'ideal',             {};
   'ACC (radar)',        'acc',               {};
@@ -43,12 +51,14 @@ schemes = {
   'NF+radar',           'nf_radar',          {'nf.sig_cal', cal3};
   'NF+radar+twin',      'nf_radar_twin',     {'nf.sig_cal', cal3};
   'NF+radar+twin+cal',  'nf_radar_twin_cal', {'nf.sig_cal', cal3};
+  'dCACC adaptive',     'dcacc',             AD;
+  'NF+radar+twin+cal adaptive', 'nf_radar_twin_cal', [{'nf.sig_cal', cal3}, AD];
 };
-losses = {'none', [];  'ge', [];  'ge', [25 40]};
-lossname = {'noloss', 'ge', 'ge_outage'};
+losses = {'none', [];  'ge', [];  'ge', [25 40];  'ge', [10 40]};
+lossname = {'noloss', 'ge', 'ge_outage', 'ge_long'};
 
 hmin = nan(size(schemes,1), size(losses,1));
-fd = fopen('headway_sweep_v4_detail.csv', 'w');
+fd = fopen('headway_sweep_v5_detail.csv', 'w');
 fprintf(fd, 'loss,scheme,h,runs_done,min_gap_worst,gamma_mean,collision,passed,failed_test\n');
 for L = 1:size(losses,1)
   for m = 1:size(schemes,1)
@@ -79,11 +89,11 @@ for L = 1:size(losses,1)
 end
 fclose(fd);
 
-fid = fopen('headway_sweep_v4.csv', 'w');
-fprintf(fid, 'scheme,hmin_noloss,hmin_ge,hmin_ge_outage\n');
+fid = fopen('headway_sweep_v5.csv', 'w');
+fprintf(fid, 'scheme%s\n', sprintf(',hmin_%s', lossname{:}));
 for m = 1:size(schemes,1)
-  fprintf(fid, '%s,%.2f,%.2f,%.2f\n', schemes{m,1}, hmin(m,1), hmin(m,2), hmin(m,3));
+  fprintf(fid, '%s%s\n', schemes{m,1}, sprintf(',%.2f', hmin(m,:)));
 end
 fclose(fid);
 
-plot_headway_sweep('headway_sweep_v4.csv', 'headway_sweep_v4.png');
+plot_headway_sweep('headway_sweep_v5.csv', 'headway_sweep_v5.png');

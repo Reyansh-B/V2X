@@ -2,6 +2,7 @@ function plot_headway_sweep(csvfile, pngfile)
 % PLOT_HEADWAY_SWEEP  Figure from a headway-sweep CSV (no need to rerun the sweep).
 %   plot_headway_sweep                       -> headway_sweep.csv    -> headway_sweep.png (v3)
 %   plot_headway_sweep('headway_sweep_v4.csv') -> headway_sweep_v4.png (v4)
+%   plot_headway_sweep('headway_sweep_v5.csv') -> headway_sweep_v5.png (v5)
 % Works for any number of loss columns named hmin_<setting>.
   if nargin < 1 || isempty(csvfile), csvfile = 'headway_sweep.csv'; end
   if nargin < 2 || isempty(pngfile), pngfile = strrep(csvfile, '.csv', '.png'); end
@@ -11,7 +12,8 @@ function plot_headway_sweep(csvfile, pngfile)
   C = textscan(fid, ['%s' repmat(' %f', 1, nL)], 'Delimiter', ','); fclose(fid);
   names = C{1}; H = cell2mat(C(2:end));
   known = {'hmin_noloss', 'no V2X loss'; 'hmin_ge', 'Gilbert-Elliott V2X loss'; ...
-           'hmin_ge_outage', 'GE V2X loss + radar outage'};
+           'hmin_ge_outage', 'GE V2X loss + radar outage'; ...
+           'hmin_ge_long', 'GE V2X loss + long radar outage'};
   leg = hdr(2:end);
   for q = 1:nL
     w = find(strcmp(known(:,1), hdr{q+1}));
